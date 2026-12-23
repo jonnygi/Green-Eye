@@ -1,0 +1,8 @@
+ollama
+requests
+chromadb
+sentence-transformers
+tree-sitter
+tree-sitter-language-pack
+semgrep
+pytest
