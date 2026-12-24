@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import hashlib
 import html
 import itertools
@@ -99,6 +100,27 @@ class Spinner:
         status = "failed" if exc_type else "done"
         sys.stdout.write(f"\r✓ {self.label} — {status} ({elapsed:0.1f}s)      \n")
         sys.stdout.flush()
+
+
+class _NullSpinner:
+    """Same interface as Spinner, but prints a plain start/done line instead of an
+    animated \\r-updating one. Several of these can safely run concurrently on
+    different threads (as with --parallel-synthesis) without interleaving and
+    garbling each other's terminal output the way concurrent Spinners would."""
+
+    def __init__(self, label: str):
+        self.label = label
+        self._start_time = 0.0
+
+    def __enter__(self) -> "_NullSpinner":
+        self._start_time = time.time()
+        print(f"  … {self.label}")
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        elapsed = time.time() - self._start_time
+        status = "failed" if exc_type else "done"
+        print(f"  ✓ {self.label} — {status} ({elapsed:0.1f}s)")
 
 
 # --------------------------------------------------------------------------
@@ -270,10 +292,17 @@ def find_semgrep_candidates(root: Path) -> dict[str, list[str]]:
     candidates: dict[str, list[str]] = {}
     for item in data.get("results", []):
         try:
-            rel_path = Path(item["path"]).resolve().relative_to(root).as_posix()
+            line = item["start"]["line"]
+            raw_path = item["path"]
+        except (KeyError, TypeError):
+            # Malformed or unexpected result shape (e.g. a Semgrep schema change,
+            # or a non-finding entry mixed into "results") — skip it rather than
+            # taking down the whole scan over one bad item.
+            continue
+        try:
+            rel_path = Path(raw_path).resolve().relative_to(root).as_posix()
         except ValueError:
-            rel_path = Path(item["path"]).as_posix()
-        line = item["start"]["line"]
+            rel_path = Path(raw_path).as_posix()
         rule = item.get("check_id", "unknown-rule")
         message = item.get("extra", {}).get("message", "")
         candidates.setdefault(rel_path, []).append(
@@ -316,10 +345,16 @@ def extract_imports(content: str) -> list[str]:
     return refs
 
 
-def extract_route_mounts(neighbor_files: list[Path], root: Path, max_lines: int = 120) -> str:
-    """Extract URL mount prefixes from parent entrypoint files (e.g., `server.ts`,
-    `app.py`) when scanning a subdirectory so synthesis can construct full PoC URLs."""
-    entrypoint_files = [
+def extract_route_mounts(
+    files: list[Path], neighbor_files: list[Path], root: Path, max_lines: int = 120
+) -> str:
+    """Extract URL mount prefixes from entrypoint files (e.g., `server.ts`, `app.py`)
+    so synthesis can construct full PoC URLs. Looks both at the primary scanned
+    `files` (the common case: scanning a whole repo, where the entrypoint is
+    scanned directly) and at `neighbor_files` (scanning just a subdirectory of a
+    larger repo, where the entrypoint lives one level up and is never otherwise
+    analyzed)."""
+    entrypoint_files = [f for f in files if f.stem.lower() in ENTRYPOINT_STEMS] + [
         f for f in neighbor_files
         if f.stem.lower() in ENTRYPOINT_STEMS and len(f.relative_to(root.parent).parts) <= 2
     ]
@@ -435,6 +470,18 @@ def _to_rel_posix(path: Path, root: Path) -> str:
     return os.path.relpath(path, root).replace("\\", "/")
 
 
+def _estimate_num_ctx(prompt_chars: int, output_budget: int, floor: int, ceiling: int) -> int:
+    """Size num_ctx (the model's reserved KV-cache window) to what this specific
+    call actually needs, instead of a flat worst-case value. A fixed oversized
+    num_ctx forces llama.cpp/Ollama to spill the KV cache out of VRAM into system
+    RAM on every call, even tiny ones, which is dramatically slower than keeping
+    it resident. ~3 chars/token (conservative) plus the output budget and a
+    safety margin for the system prompt and schema overhead, clamped to
+    [floor, ceiling] so this never exceeds what was previously a known-safe value."""
+    estimated_tokens = (prompt_chars // 3) + output_budget + 2000
+    return min(ceiling, max(floor, estimated_tokens))
+
+
 def with_line_numbers(content: str) -> str:
     """Prefix each line with its 1-indexed line number."""
     lines = content.splitlines()
@@ -450,6 +497,16 @@ FILE_SYSTEM_PROMPT = """You analyze source code to extract architecturally signi
 components: core logic, state handlers, and user-input entry points.
 Skip boilerplate and trivial code entirely (return an empty components list for such files).
 For any component that touches user-controlled input, describe its flow from entry to sink.
+Also report a component as architecturally significant when it has NO tainted input at all but
+still: queries or returns data across multiple users/records without scoping to the requesting
+user, returns a list or enumeration of accounts, or returns fields that look sensitive (tokens,
+secrets, password/TOTP hashes) even if nominally masked. These are broken-access-control /
+bulk-data-exposure bugs — the vulnerability is the ABSENCE of an authorization check, not a
+flow from input to sink, so do not skip a handler just because nothing in it is attacker-
+controlled. If the handler itself gives no sign of an auth/role check (e.g. no middleware
+visible in this file), say so in missing_external_context (e.g. "need to confirm whether this
+route is mounted behind an auth/admin-only middleware in server.ts") rather than assuming one
+exists elsewhere.
 If understanding a component requires code defined elsewhere, say so explicitly — name the
 file, module, or function you'd need, not just "external dependency".
 Always include the exact start_line and end_line (1-indexed, matching the numbered
@@ -497,9 +554,39 @@ OUTPUT:
       "code_snippet": "export function login(req, res) {\\n  const q = `SELECT * FROM users WHERE email='${req.body.email}'`\\n  const user = db.query(q)\\n  res.json(user)\\n}"
     }
   ]
+}
+
+A second example — a handler with NO tainted input, where the bug is a missing authorization
+check rather than a taint flow. Do not treat the absence of req.* usage as a reason to skip it:
+
+INPUT:
+FILE: routes/userList.ts
+ 1 | export async function listUsers (req, res) {
+ 2 |   const users = await UserModel.findAll()
+ 3 |   res.json({ data: users.map(u => ({ ...u.dataValues, password: u.password })) })
+ 4 | }
+
+OUTPUT:
+{
+  "reasoning": "listUsers() takes no request parameters and has no tainted input, so a pure taint-flow reading would call it boilerplate. But it queries every user row with no filter scoping to the requesting user, and returns each user's full record including the raw password field, over what (from this file alone) appears to be an unauthenticated route. The vulnerability here is the missing authorization/ownership check, not an injection — that's still architecturally significant and must be reported.",
+  "functionality": "Defines a handler that returns every user's full record, including password hashes.",
+  "components": [
+    {
+      "name": "listUsers",
+      "type": "Broken Access Control / Bulk Data Exposure",
+      "start_line": 1,
+      "end_line": 4,
+      "operational_insight": "Returns every row of the users table, unscoped to the caller, including the raw password field.",
+      "input_flow": "None — there is no tainted input here. The issue is the absence of any per-user scoping or role check before querying and returning all records.",
+      "missing_external_context": "Need to confirm whether this route is mounted behind an auth/admin-only middleware in server.ts or a router-level guard — this file alone shows no such check.",
+      "code_snippet": "export async function listUsers (req, res) {\\n  const users = await UserModel.findAll()\\n  res.json({ data: users.map(u => ({ ...u.dataValues, password: u.password })) })\\n}"
+    }
+  ]
 }"""
 
-ANALYSIS_CACHE_VERSION = "v2.2"
+ANALYSIS_CACHE_VERSION = "v2.3"  # bumped: FILE_SYSTEM_PROMPT now also flags broken-access-
+# control / bulk-data-exposure handlers with no tainted input (see FILE_SYSTEM_PROMPT) —
+# invalidates prior cached "skipped" results that predate this change
 
 
 def cache_path_for(root: Path) -> Path:
@@ -578,6 +665,14 @@ def analyze_file(
         hints_block = "\n\nSEMGREP HINTS:\n" + "\n".join(f"- {h}" for h in semgrep_hints)
     prompt = f"FILE: {rel_path}\n\n{numbered}{hints_block}"
 
+    # Floor/ceiling of 4096/16384 preserve the prior behavior as bounds: 16384 was
+    # already verified safe for the worst case (a file truncated to MAX_FILE_CHARS),
+    # this just stops every smaller file from paying for that worst case too.
+    num_ctx = _estimate_num_ctx(
+        prompt_chars=len(prompt) + len(FILE_SYSTEM_PROMPT),
+        output_budget=4096, floor=4096, ceiling=16384,
+    )
+
     label = f"{progress} analyzing {rel_path}".strip()
     with Spinner(label):
         response = ollama.generate(
@@ -585,7 +680,7 @@ def analyze_file(
             prompt=prompt,
             system=FILE_SYSTEM_PROMPT,
             format=FILE_ANALYSIS_SCHEMA,
-            options={"temperature": 0, "seed": SEED, "num_ctx": 16384, "num_predict": 4096},
+            options={"temperature": 0, "seed": SEED, "num_ctx": num_ctx, "num_predict": 4096},
         )
 
     try:
@@ -743,7 +838,7 @@ Severity calibration (impact AND exploitability, not impact alone):
 Set requires_local_access and requires_auth accurately — they gate the severity cap.
 
 False-positive filtering rules:
-  - Do not report path traversal when the handler explicitly rejects `/` or `\` in the
+  - Do not report path traversal when the handler explicitly rejects `/` or `\\` in the
     filename (e.g. `if (!file.includes('/'))`) unless a null-byte or encoding bypass reaches
     a permissive path join.
   - Do not report read-only public frontend configuration endpoints (such as
@@ -838,12 +933,17 @@ def _synthesize_once(
     seed: int,
     run_label: str,
     temperature: float = 0.0,
+    show_spinner: bool = True,
 ) -> Optional[list[Finding]]:
     """Execute a single synthesis pass and apply deterministic severity caps."""
-    estimated_tokens = (len(context) // 3) + 18000
-    num_ctx = min(32768, max(16384, estimated_tokens))
+    num_ctx = _estimate_num_ctx(
+        prompt_chars=len(context) + len(SYNTHESIS_SYSTEM_PROMPT),
+        output_budget=16384, floor=16384, ceiling=32768,
+    )
 
-    with Spinner(f"synthesizing findings ({run_label}, seed={seed}, temp={temperature})"):
+    label = f"synthesizing findings ({run_label}, seed={seed}, temp={temperature})"
+    spin = Spinner(label) if show_spinner else _NullSpinner(label)
+    with spin:
         response = ollama.chat(
             model=model,
             messages=[
@@ -971,22 +1071,50 @@ def resolve_finding_file(name: str, notes: list[FileNote]) -> str:
 def synthesize_findings(
     context: str, model: str, runs: int = SYNTHESIS_RUNS,
     notes: Optional[list[FileNote]] = None,
+    parallel: bool = False,
 ) -> list[Finding]:
     """Run synthesis `runs` times and cluster findings by file, line proximity,
-    and vulnerability family across runs."""
-    runs = max(runs, 1)
-    attempts = [_synthesize_once(context, model, SEED, "run 1/primary", temperature=0.0)]
-    attempts += [
-        _synthesize_once(
-            context, model, SEED + i, f"run {i + 1}/{runs} (consistency)",
-            temperature=CONSISTENCY_TEMPERATURE,
-        )
-        for i in range(1, runs)
+    and vulnerability family across runs.
+
+    The `runs` passes are fully independent (different seeds/temperatures over
+    the same fixed context), so with `parallel=True` they're submitted to Ollama
+    concurrently instead of one after another. This only helps if the Ollama
+    server actually has the VRAM/`OLLAMA_NUM_PARALLEL` headroom to serve more than
+    one request on this model at once — if not, Ollama just serializes them
+    anyway (or worse, two concurrent contexts fight over the same VRAM and both
+    slow down), so this defaults to off."""
+    requested_runs = max(runs, 1)
+    run_specs = [(SEED, "run 1/primary", 0.0)] + [
+        (SEED + i, f"run {i + 1}/{requested_runs} (consistency)", CONSISTENCY_TEMPERATURE)
+        for i in range(1, requested_runs)
     ]
+
+    if parallel and requested_runs > 1:
+        print(f"    running {requested_runs} synthesis passes in parallel")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=requested_runs) as pool:
+            futures = [
+                pool.submit(_synthesize_once, context, model, seed, label, temp, show_spinner=False)
+                for seed, label, temp in run_specs
+            ]
+            attempts = [f.result() for f in futures]
+    else:
+        attempts = [
+            _synthesize_once(context, model, seed, label, temperature=temp)
+            for seed, label, temp in run_specs
+        ]
     all_runs = [r for r in attempts if r is not None]
     if not all_runs:
         raise RuntimeError("All synthesis runs failed; this is NOT a clean scan result.")
-    runs = len(all_runs)
+    if len(all_runs) < requested_runs:
+        print(
+            f"    WARNING: only {len(all_runs)}/{requested_runs} synthesis runs produced "
+            f"valid output; self-consistency filtering is running on a reduced sample"
+        )
+    # Keep `requested_runs` (not the surviving count) as the majority denominator:
+    # otherwise a lone surviving run trivially satisfies a self-redefined "majority of
+    # one" and every one of its findings escapes the below-majority downgrade below,
+    # even though it never got any real cross-run corroboration.
+    runs = requested_runs
 
     for f in itertools.chain.from_iterable(all_runs):
         f.file = resolve_finding_file(f.file, notes or [])
@@ -1455,6 +1583,7 @@ def run_scan(
     use_semgrep: bool = True,
     synthesis_runs: int = SYNTHESIS_RUNS,
     allow_shell: bool = False,
+    parallel_synthesis: bool = False,
 ) -> list[Finding]:
     """Execute the full static analysis, synthesis, and verification pipeline."""
     root = Path(target).resolve()
@@ -1548,11 +1677,13 @@ def run_scan(
     relevant = store.query_many(RETRIEVAL_QUERIES, k_each=10)
     context = store.render(relevant)
 
-    route_mount_map = extract_route_mounts(neighbor_files, root)
+    route_mount_map = extract_route_mounts(files, neighbor_files, root)
     if route_mount_map:
         context = route_mount_map + "\n\n" + context
 
-    findings = synthesize_findings(context, model, runs=synthesis_runs, notes=store.notes)
+    findings = synthesize_findings(
+        context, model, runs=synthesis_runs, notes=store.notes, parallel=parallel_synthesis
+    )
 
     for finding in findings:
         matching_note = next((n for n in store.notes if n.rel_path == finding.file), None)
@@ -1644,6 +1775,15 @@ if __name__ == "__main__":
         "--allow-shell-poc", action="store_true",
         help="Execute model-generated shell PoCs in --sandbox-container",
     )
+    parser.add_argument(
+        "--parallel-synthesis", action="store_true",
+        help=(
+            "Run the self-consistency synthesis passes concurrently instead of "
+            "sequentially. Only speeds things up if your Ollama server has the "
+            "VRAM/OLLAMA_NUM_PARALLEL headroom to serve more than one request on "
+            "this model at once; otherwise Ollama just serializes them anyway."
+        ),
+    )
     args = parser.parse_args()
 
     if args.no_cache:
@@ -1658,6 +1798,7 @@ if __name__ == "__main__":
         use_semgrep=not args.no_semgrep,
         synthesis_runs=args.synthesis_runs,
         allow_shell=args.allow_shell_poc,
+        parallel_synthesis=args.parallel_synthesis,
     )
     print_report(results)
 
