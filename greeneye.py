@@ -223,6 +223,7 @@ class FileNote:
     imports: list[str] = field(default_factory=list)
     defined_functions: list[str] = field(default_factory=list)
     reasoning: str = ""
+    context_only: bool = False
 
 
 @dataclass
@@ -709,8 +710,14 @@ class ContextStore:
             if n.defined_functions:
                 meta_lines.append(f"  defines: {', '.join(n.defined_functions)}")
             meta_block = ("\n" + "\n".join(meta_lines)) if meta_lines else ""
+            header = (
+                f"=== {n.rel_path} (DEPENDENCY CONTEXT ONLY — do not report standalone findings "
+                f"here unless tainted input from a scanned route reaches an unsafe sink here) ==="
+                if n.context_only
+                else f"=== {n.rel_path} ==="
+            )
 
-            blocks.append(f"=== {n.rel_path} ==={meta_block}\n{n.functionality}\n{comp_lines}")
+            blocks.append(f"{header}{meta_block}\n{n.functionality}\n{comp_lines}")
         return "\n\n".join(blocks)
 
 
@@ -734,6 +741,16 @@ Severity calibration (impact AND exploitability, not impact alone):
   - CRITICAL/HIGH: remotely exploitable, no/low authentication required, high reliability.
   - MEDIUM/LOW at most: requires local access, admin privileges, or control over server files.
 Set requires_local_access and requires_auth accurately — they gate the severity cap.
+
+False-positive filtering rules:
+  - Do not report path traversal when the handler explicitly rejects `/` or `\` in the
+    filename (e.g. `if (!file.includes('/'))`) unless a null-byte or encoding bypass reaches
+    a permissive path join.
+  - Do not report read-only public frontend configuration endpoints (such as
+    `/application-configuration`) as information disclosure unless they expose secrets,
+    credentials, or internal filesystem paths.
+  - When a file contains distinct unsafe parser sinks (e.g. XML, YAML, or ZIP handlers),
+    report the specific parser functions rather than the generic upload middleware entry point.
 
 Only report findings you can tie to a specific file and line range from the given context.
 Provide a concrete PoC (payload, request, or script) grounded in the actual code shown.
@@ -767,7 +784,7 @@ unsafe YAML deserialization), use multipart/form-data explicitly with a boundary
     --poc123--
 A PoC that omits the `METHOD /path` line cannot be executed by the verifier.
 
-Report at most 15 findings. If more than 15 are plausible, keep the 15 most severe and
+Report at most 25 findings. If more than 25 are plausible, keep the 25 most severe and
 most confidently grounded in the given context, and drop the rest rather than padding
 the list with marginal or speculative ones.
 
@@ -823,6 +840,9 @@ def _synthesize_once(
     temperature: float = 0.0,
 ) -> Optional[list[Finding]]:
     """Execute a single synthesis pass and apply deterministic severity caps."""
+    estimated_tokens = (len(context) // 3) + 18000
+    num_ctx = min(32768, max(16384, estimated_tokens))
+
     with Spinner(f"synthesizing findings ({run_label}, seed={seed}, temp={temperature})"):
         response = ollama.chat(
             model=model,
@@ -831,12 +851,17 @@ def _synthesize_once(
                 {"role": "user", "content": f"REPOSITORY CONTEXT:\n\n{context}"},
             ],
             format=FINDING_SCHEMA,
-            options={"temperature": temperature, "seed": seed, "num_ctx": 65536, "num_predict": 8192},
+            options={"temperature": temperature, "seed": seed, "num_ctx": num_ctx, "num_predict": 16384},
         )
+    raw_content = response.get("message", {}).get("content", "")
     try:
-        data = json.loads(response["message"]["content"])
-    except (json.JSONDecodeError, KeyError):
-        print(f"    WARNING: {run_label} returned invalid output; run ignored")
+        data = json.loads(raw_content)
+    except json.JSONDecodeError:
+        reason = response.get("done_reason", "unknown")
+        print(
+            f"    WARNING: {run_label} returned invalid JSON "
+            f"(done_reason={reason}, chars={len(raw_content)}); run ignored"
+        )
         return None
 
     reasoning = data.get("reasoning", "")
@@ -1011,10 +1036,8 @@ def synthesize_findings(
 # --------------------------------------------------------------------------
 
 HTTP_LINE_RE = re.compile(
-    # Spaces are accepted only inside the query string, where payloads such as
-    # ' OR '1'='1'-- need them; allowing them in the path would match prose.
     r"^[ \t]*(GET|POST|PUT|PATCH|DELETE)[ \t]+(?:https?://[^/\s]+)?"
-    r"(/[^\s?]*(?:\?[^\r\n]*?)?)(?:[ \t]+HTTP/\d(?:\.\d)?)?[ \t]*\r?$",
+    r"(/[^\r\n]*?)(?:[ \t]+HTTP/\d(?:\.\d)?)?[ \t]*\r?$",
     re.IGNORECASE | re.MULTILINE,
 )
 # Looks like a request line, even if HTTP_LINE_RE cannot parse it
@@ -1463,7 +1486,9 @@ def run_scan(
     store = ContextStore()
     analyzed: dict[str, Path] = {}
 
-    def analyze_and_store(fpath: Path, progress: str) -> Optional[FileNote]:
+    def analyze_and_store(
+        fpath: Path, progress: str, context_only: bool = False
+    ) -> Optional[FileNote]:
         rel = _to_rel_posix(fpath, root)
         if rel in analyzed:
             return None
@@ -1475,6 +1500,7 @@ def run_scan(
         if note is None:
             print("    -> skipped (no components / parse failure)")
             return None
+        note.context_only = context_only
         print(f"    -> {len(note.components)} component(s)")
         store.add(note)
         return note
@@ -1508,7 +1534,7 @@ def run_scan(
             if rel in analyzed:
                 continue
             print(f"  [hop {hop + 1}] resolving missing context '{reference}' -> {rel}")
-            analyze_and_store(abs_path, progress=f"  [hop {hop + 1}]")
+            analyze_and_store(abs_path, progress=f"  [hop {hop + 1}]", context_only=True)
             resolved_any = True
         if not resolved_any:
             break
@@ -1540,6 +1566,10 @@ def run_scan(
                     "code_snippet": finding.vulnerable_code,
                 },
             )
+        if not finding.citation_verified:
+            if finding.original_severity is None:
+                finding.original_severity = finding.severity
+            finding.severity = "INFORMATIONAL"
         finding.poc_result = run_poc_in_sandbox(
             finding, sandbox_container, target_url, allow_shell, baseline_sig
         )
@@ -1565,7 +1595,7 @@ def print_report(findings: list[Finding]) -> None:
     for f in findings:
         print(f"\n[{f.severity}] {f.vuln_type} — {f.file}:{f.start_line}-{f.end_line}")
         if f.original_severity and f.original_severity != f.severity:
-            print(f"  (model's original severity before consistency downgrade: {f.original_severity})")
+            print(f"  (model's original severity before downgrade: {f.original_severity})")
         if f.label_variants:
             print(f"  (runs agreed on location, disagreed on label: {', '.join(f.label_variants)})")
         print(f"  impact: {f.impact}")
@@ -1575,7 +1605,7 @@ def print_report(findings: list[Finding]) -> None:
         if f.poc_confirmed is not None:
             print(f"  poc_confirmed: {f.poc_confirmed}")
         if not f.citation_verified:
-            print("  ⚠ unverified citation — treat as unconfirmed lead, not a finding")
+            print("  ⚠ unverified citation — demoted to INFORMATIONAL lead")
         if "below majority" in f.consistency:
             print("  ⚠ did not reach majority across synthesis runs — low-confidence lead")
 
