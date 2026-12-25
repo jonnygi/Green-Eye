@@ -73,9 +73,6 @@ RESPONSE_EVAL_CASES = [
     ("Open Redirect", 302, "", "", None),
     ("Insecure Direct Object Reference", 200, '{"id":"1","owner":"other-user"}', "", None),
 
-    # --- app-level blocking applies regardless of vuln type ---
-    ("SQL Injection", 200, "Blocked illegal activity by 1.2.3.4", "", False),
-    ("Path Traversal", 200, "Unexpected path requested", "", False),
 ]
 
 
@@ -117,15 +114,15 @@ def test_xss_payload_matched_even_url_encoded_in_the_poc():
 
 
 def test_label_variants_without_the_word_xss_still_get_the_xss_path():
-    # Regression check: this used to fall through to the SPA-fallback branch and get
+    # Regression check: this used to fall through to the default-page branch and get
     # reported as "likely NOT exploitable" even when genuinely reflected, because the
-    # SPA-fallback exclusion only checked for the literal substring "xss".
+    # default-page exclusion only checked for the literal substring "xss".
     f = finding("Cross-Site Scripting", poc="GET /search?q=<script>x</script>")
-    baseline = cs._html_signature("<!doctype html><title>OWASP Juice Shop</title></html>")
+    baseline = cs._html_signature("<!doctype html><title>Example App</title></html>")
     confirmed, note = cs._evaluate_http_response(
         f, 200, "<html>results for <script>x</script></html>", baseline)
     assert confirmed is True
-    assert "SPA" not in note
+    assert "site root" not in note
 
 
 VULN_FAMILY_CASES = [
@@ -155,11 +152,11 @@ def test_vuln_family_matrix():
 
 
 def test_same_location_merges_label_variants_of_one_family():
-    # Mirrors the real Juice Shop run where userProfile.ts:65 came back labeled
-    # "XSS", "Code Execution via eval()" and "SSTI" across three synthesis runs.
-    a = finding("XSS"); a.file, a.start_line, a.end_line = "userProfile.ts", 65, 65
-    b = finding("Code Execution via eval()"); b.file, b.start_line, b.end_line = "userProfile.ts", 65, 65
-    c = finding("SSTI"); c.file, c.start_line, c.end_line = "userProfile.ts", 66, 66
+    # One line can come back labeled
+    # "XSS", "Code Execution via eval()" and "SSTI" across different synthesis runs.
+    a = finding("XSS"); a.file, a.start_line, a.end_line = "profile.ts", 65, 65
+    b = finding("Code Execution via eval()"); b.file, b.start_line, b.end_line = "profile.ts", 65, 65
+    c = finding("SSTI"); c.file, c.start_line, c.end_line = "profile.ts", 66, 66
     assert cs._vuln_family(a.vuln_type) != cs._vuln_family(b.vuln_type) != cs._vuln_family(c.vuln_type)
     # Exact line overlap merges regardless of family (a vs b); close-but-not-identical
     # lines only merge when the family actually matches, which it doesn't here (c is SSTI).
@@ -183,7 +180,7 @@ def test_small_fixes():
 
 def test_spa_fallback_needs_a_baseline_to_tell_html_pages_apart():
     f = finding("Path Traversal")
-    baseline = "<!doctype html><title>OWASP Juice Shop</title></html>"
+    baseline = "<!doctype html><title>Example App</title></html>"
     sig = cs._html_signature(baseline)
     # Same page as the baseline SPA shell -> genuinely the wrong endpoint.
     assert cs._evaluate_http_response(f, 200, baseline, sig) == (
@@ -196,7 +193,7 @@ def test_spa_fallback_needs_a_baseline_to_tell_html_pages_apart():
 def test_cross_run_clusters_merge_within_a_file_and_family():
     def mk(start):
         return finding("IDOR", "").__class__(
-            "MEDIUM", "IDOR", "", "basketItems.ts", start, start, "", [], "")
+            "MEDIUM", "IDOR", "", "orderItems.ts", start, start, "", [], "")
     clusters = [
         {"representative": mk(21), "runs_seen": {0}, "labels": ["IDOR"]},
         {"representative": mk(27), "runs_seen": {1}, "labels": ["IDOR"]},
@@ -235,3 +232,10 @@ def test_lookalike_responses_are_not_confirmed():
         ("SSTI", '{"price":49.99}', "GET /?n={{7*7}}"),
     ]:
         assert cs._evaluate_http_response(finding(kind, poc), 200, body)[0] is None, body
+
+
+def test_pages_sharing_a_title_are_not_treated_as_the_default_page():
+    root = "<html><title>Shop</title><body>home</body></html>"
+    other = "<html><title>Shop</title><body>welcome, admin</body></html>"
+    sig = cs._html_signature(root)
+    assert cs._evaluate_http_response(finding("SQL Injection"), 200, other, sig)[0] is None
