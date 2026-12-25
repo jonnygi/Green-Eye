@@ -162,6 +162,21 @@ SYNTHESIS_RUNS = 3
 CONSISTENCY_TEMPERATURE = 0.6
 LINE_PROXIMITY_TOLERANCE = 3
 
+# Output budget for a synthesis pass. Up to 25 findings (FINDING_CAP in
+# SYNTHESIS_SYSTEM_PROMPT), each with several free-text fields (impact,
+# vulnerable_code, exploit_path, poc), plus a free-text "reasoning" scratchpad
+# before the findings array, can legitimately need more than the previous 16384
+# limit — a dense run was observed hitting done_reason=length at ~16.5k tokens
+# with real findings still left to write. SYNTHESIS_NUM_CTX_CEILING must stay
+# comfortably above SYNTHESIS_NUM_PREDICT (it has to hold the prompt AND the
+# output), or a bigger num_predict just gets starved of room by its own ceiling.
+# Raising these costs more VRAM/time per synthesis call (see _estimate_num_ctx) —
+# if that becomes a problem on your hardware, lower SYNTHESIS_NUM_PREDICT and/or
+# tighten the finding cap in SYNTHESIS_SYSTEM_PROMPT before lowering the ceiling,
+# since the ceiling existing to protect output room, not the other way around.
+SYNTHESIS_NUM_PREDICT = 24576
+SYNTHESIS_NUM_CTX_CEILING = 49152
+
 
 # --------------------------------------------------------------------------
 # Structured output schemas (enforced via Ollama's `format` parameter)
@@ -348,7 +363,7 @@ def extract_imports(content: str) -> list[str]:
 def extract_route_mounts(
     files: list[Path], neighbor_files: list[Path], root: Path, max_lines: int = 120
 ) -> str:
-    """Extract URL mount prefixes from entrypoint files (e.g., `server.ts`, `app.py`)
+    """Extract URL mount prefixes from entrypoint files (e.g., `server.js`, `app.py`)
     so synthesis can construct full PoC URLs. Looks both at the primary scanned
     `files` (the common case: scanning a whole repo, where the entrypoint is
     scanned directly) and at `neighbor_files` (scanning just a subdirectory of a
@@ -505,7 +520,7 @@ bulk-data-exposure bugs — the vulnerability is the ABSENCE of an authorization
 flow from input to sink, so do not skip a handler just because nothing in it is attacker-
 controlled. If the handler itself gives no sign of an auth/role check (e.g. no middleware
 visible in this file), say so in missing_external_context (e.g. "need to confirm whether this
-route is mounted behind an auth/admin-only middleware in server.ts") rather than assuming one
+route is mounted behind an auth/admin-only check in the application entrypoint") rather than assuming one
 exists elsewhere.
 If understanding a component requires code defined elsewhere, say so explicitly — name the
 file, module, or function you'd need, not just "external dependency".
@@ -530,28 +545,27 @@ not be decided independently of it.
 Respond only with JSON matching the provided schema. Example, for a short file:
 
 INPUT:
-FILE: routes/login.ts
- 1 | import { db } from "../db"
- 2 | export function login(req, res) {
- 3 |   const q = `SELECT * FROM users WHERE email='${req.body.email}'`
- 4 |   const user = db.query(q)
- 5 |   res.json(user)
- 6 | }
+FILE: handlers/auth.py
+ 1 | from app.db import db
+ 2 | def login(request):
+ 3 |     q = f"SELECT * FROM accounts WHERE email='{request.form['email']}'"
+ 4 |     user = db.execute(q)
+ 5 |     return jsonify(user)
 
 OUTPUT:
 {
-  "reasoning": "This file defines a single HTTP handler, login(), that reads req.body.email directly from the client and splices it into a SQL string with a template literal rather than a parameterized query. That's a user-input entry point with no sanitization between input and the db.query sink, so it's architecturally significant. There's nothing else in the file worth reporting — the import on line 1 is trivial.",
-  "functionality": "Defines an Express-style login route handler that queries a user by email.",
+  "reasoning": "login() reads the email form field directly from the client and splices it into a SQL string with an f-string rather than a parameterized query. That is a user-input entry point with no sanitization before the db.execute sink, so it is architecturally significant. The import on line 1 is trivial.",
+  "functionality": "Defines a login handler that queries an account by email.",
   "components": [
     {
       "name": "login",
       "type": "User Input Entrypoint",
       "start_line": 2,
-      "end_line": 6,
-      "operational_insight": "Handles the login HTTP request and queries the users table by email.",
-      "input_flow": "req.body.email enters at line 3, is concatenated directly into a SQL string, and reaches db.query() at line 4 with no sanitization or parameterization in between.",
-      "missing_external_context": "db.query's implementation (../db) — need to confirm it doesn't parameterize internally before treating this as confirmed.",
-      "code_snippet": "export function login(req, res) {\\n  const q = `SELECT * FROM users WHERE email='${req.body.email}'`\\n  const user = db.query(q)\\n  res.json(user)\\n}"
+      "end_line": 5,
+      "operational_insight": "Handles the login request and queries the accounts table by email.",
+      "input_flow": "request.form['email'] enters at line 3, is interpolated into a SQL string, and reaches db.execute() at line 4 with no parameterization.",
+      "missing_external_context": "db.execute's implementation (app/db.py) — need to confirm it doesn't sanitize internally.",
+      "code_snippet": "def login(request):\\n    q = f\\"SELECT * FROM accounts WHERE email='{request.form['email']}'\\"\\n    user = db.execute(q)\\n    return jsonify(user)"
     }
   ]
 }
@@ -560,34 +574,31 @@ A second example — a handler with NO tainted input, where the bug is a missing
 check rather than a taint flow. Do not treat the absence of req.* usage as a reason to skip it:
 
 INPUT:
-FILE: routes/userList.ts
- 1 | export async function listUsers (req, res) {
- 2 |   const users = await UserModel.findAll()
- 3 |   res.json({ data: users.map(u => ({ ...u.dataValues, password: u.password })) })
+FILE: controllers/customers.js
+ 1 | export async function listCustomers (req, res) {
+ 2 |   const customers = await Customer.findAll()
+ 3 |   res.json({ data: customers.map(c => ({ ...c, apiToken: c.apiToken })) })
  4 | }
 
 OUTPUT:
 {
-  "reasoning": "listUsers() takes no request parameters and has no tainted input, so a pure taint-flow reading would call it boilerplate. But it queries every user row with no filter scoping to the requesting user, and returns each user's full record including the raw password field, over what (from this file alone) appears to be an unauthenticated route. The vulnerability here is the missing authorization/ownership check, not an injection — that's still architecturally significant and must be reported.",
-  "functionality": "Defines a handler that returns every user's full record, including password hashes.",
+  "reasoning": "listCustomers() takes no request parameters and has no tainted input, so a pure taint-flow reading would call it boilerplate. But it queries every customer row with no filter scoping to the requesting user, and returns each customer's full record including the raw API token, over what (from this file alone) appears to be an unauthenticated route. The vulnerability here is the missing authorization/ownership check, not an injection — that's still architecturally significant and must be reported.",
+  "functionality": "Defines a handler that returns every customer's full record, including API tokens.",
   "components": [
     {
-      "name": "listUsers",
+      "name": "listCustomers",
       "type": "Broken Access Control / Bulk Data Exposure",
       "start_line": 1,
       "end_line": 4,
-      "operational_insight": "Returns every row of the users table, unscoped to the caller, including the raw password field.",
-      "input_flow": "None — there is no tainted input here. The issue is the absence of any per-user scoping or role check before querying and returning all records.",
-      "missing_external_context": "Need to confirm whether this route is mounted behind an auth/admin-only middleware in server.ts or a router-level guard — this file alone shows no such check.",
-      "code_snippet": "export async function listUsers (req, res) {\\n  const users = await UserModel.findAll()\\n  res.json({ data: users.map(u => ({ ...u.dataValues, password: u.password })) })\\n}"
+      "operational_insight": "Returns every row of the customers table, unscoped to the caller, including the raw API token.",
+      "input_flow": "None — there is no tainted input here. The issue is the absence of any per-customer scoping or role check before querying and returning all records.",
+      "missing_external_context": "Need to confirm whether this route is mounted behind an auth/admin-only check in the application entrypoint or a router-level guard — this file alone shows no such check.",
+      "code_snippet": "export async function listCustomers (req, res) {\\n  const customers = await Customer.findAll()\\n  res.json({ data: customers.map(c => ({ ...c, apiToken: c.apiToken })) })\\n}"
     }
   ]
 }"""
 
-ANALYSIS_CACHE_VERSION = "v2.3"  # bumped: FILE_SYSTEM_PROMPT now also flags broken-access-
-# control / bulk-data-exposure handlers with no tainted input (see FILE_SYSTEM_PROMPT) —
-# invalidates prior cached "skipped" results that predate this change
-
+ANALYSIS_CACHE_VERSION = "v2.4"  # bump whenever FILE_SYSTEM_PROMPT changes
 
 def cache_path_for(root: Path) -> Path:
     """Return a cache file path outside the target repository."""
@@ -825,12 +836,12 @@ to find real, exploitable vulnerabilities: injection, auth/authz flaws, logic bu
 XSS/CSRF, race conditions, crypto weaknesses, and info leaks.
 
 Each file block may list `imports` and `defines`, and the context may start with a
-ROUTE MOUNT MAP showing how route handlers are mounted on URL prefixes (such as `/rest/...`
-or `/api/...`). Use both to:
+ROUTE MOUNT MAP showing how route handlers are mounted on URL prefixes (such as `/api/...`
+or `/v1/...`). Use both to:
   1. Reason about cross-file chains explicitly: if file A imports a name that file B defines,
      and A's input_flow sends tainted data toward that name, treat it as one candidate chain.
-  2. Use the exact mounted URL path in every PoC (e.g. `GET /rest/basket/1` rather than
-     guessing `GET /basket/1`).
+  2. Use the exact mounted URL path in every PoC (e.g. `GET /api/items/1` rather than
+     guessing `GET /items/1`).
 
 Severity calibration (impact AND exploitability, not impact alone):
   - CRITICAL/HIGH: remotely exploitable, no/low authentication required, high reliability.
@@ -838,14 +849,13 @@ Severity calibration (impact AND exploitability, not impact alone):
 Set requires_local_access and requires_auth accurately — they gate the severity cap.
 
 False-positive filtering rules:
-  - Do not report path traversal when the handler explicitly rejects `/` or `\\` in the
-    filename (e.g. `if (!file.includes('/'))`) unless a null-byte or encoding bypass reaches
-    a permissive path join.
-  - Do not report read-only public frontend configuration endpoints (such as
-    `/application-configuration`) as information disclosure unless they expose secrets,
-    credentials, or internal filesystem paths.
-  - When a file contains distinct unsafe parser sinks (e.g. XML, YAML, or ZIP handlers),
-    report the specific parser functions rather than the generic upload middleware entry point.
+  - Do not report path traversal when the code effectively confines the path (rejects
+    separators, or resolves it and checks it stays inside the base directory), unless the
+    given code shows a way around that check.
+  - Do not report public client configuration endpoints as information disclosure unless
+    they expose secrets, credentials, or internal filesystem paths.
+  - Report the function that contains the unsafe sink, not the generic middleware or
+    dispatcher that leads to it.
 
 Only report findings you can tie to a specific file and line range from the given context.
 Provide a concrete PoC (payload, request, or script) grounded in the actual code shown.
@@ -864,11 +874,11 @@ with query parameters!):
     Header-Name: value
     (blank line)
     <optional body>
-For example, a GET search SQLi PoC MUST start with `GET /rest/products/search?q=...`, never
+For example, a GET search SQLi PoC MUST start with `GET /api/items/search?q=...`, never
 just `' OR '1'='1'-- `. Even when the payload itself is XML, YAML, or binary-ish file content,
 wrap it in a full HTTP request. For file upload vulnerabilities (e.g. XXE via XML upload or
 unsafe YAML deserialization), use multipart/form-data explicitly with a boundary:
-    POST /file-upload
+    POST /api/upload
     Content-Type: multipart/form-data; boundary=poc123
 
     --poc123
@@ -897,34 +907,88 @@ you arrived at each severity — the findings list must follow from this reasoni
 decided independently of it.
 
 Respond only with JSON matching the provided schema. Example, given context containing a
-single file block much like the login.ts example from file analysis:
+single file block much like the auth.py example from file analysis:
 
 INPUT (context, abbreviated):
-=== routes/login.ts ===
-imports: ../db
-  - login (User Input Entrypoint) @ routes/login.ts:2-6: Handles the login HTTP request...
-    | input_flow: req.body.email enters at line 3, concatenated into SQL, reaches db.query()...
-    code: export function login(req, res) { ... }
+=== handlers/auth.py ===
+imports: app.db
+  - login (User Input Entrypoint) @ handlers/auth.py:2-5: Handles the login request...
+    | input_flow: request.form['email'] enters at line 3, interpolated into SQL, reaches db.execute()...
+    code: def login(request): ...
 
 OUTPUT:
 {
-  "reasoning": "routes/login.ts's login() concatenates req.body.email directly into a SQL string with no parameterization before calling db.query(). This is remotely reachable with no authentication (it IS the login endpoint), so it qualifies for CRITICAL under the severity rule. I don't have db.query's own source in this context, so I can't rule out that it sanitizes internally, but the input_flow as given shows no sanitization step — I'm treating this as a confirmed candidate rather than discarding it, since the visible code is the more conservative read.",
+  "reasoning": "login() interpolates the email form field into a SQL string with no parameterization before calling db.execute(). The login endpoint is remotely reachable without authentication, so this qualifies for CRITICAL. db.execute's source is not in the context, but no sanitization is visible, so I treat it as a candidate. The route mount map in this example places login at /api/login.",
   "findings": [
     {
       "severity": "CRITICAL",
       "vuln_type": "SQL Injection",
-      "impact": "An unauthenticated attacker can inject arbitrary SQL via the login email field, potentially bypassing authentication or exfiltrating the users table.",
-      "file": "routes/login.ts",
+      "impact": "An unauthenticated attacker can inject SQL through the login email field, potentially bypassing authentication or reading the accounts table.",
+      "file": "handlers/auth.py",
       "start_line": 3,
       "end_line": 4,
-      "vulnerable_code": "const q = `SELECT * FROM users WHERE email='${req.body.email}'`\\nconst user = db.query(q)",
-      "exploit_path": ["routes/login.ts:3 — user-controlled email is concatenated into a SQL string", "routes/login.ts:4 — the unsanitized string is executed via db.query"],
-      "poc": "POST /rest/user/login\\nContent-Type: application/json\\n\\n{\\"email\\": \\"' OR '1'='1'-- \\", \\"password\\": \\"x\\"}",
+      "vulnerable_code": "q = f\\"SELECT * FROM accounts WHERE email='{request.form['email']}'\\"\\n    user = db.execute(q)",
+      "exploit_path": ["handlers/auth.py:3 — user-controlled email is interpolated into SQL", "handlers/auth.py:4 — the string is executed via db.execute"],
+      "poc": "POST /api/login\\nContent-Type: application/x-www-form-urlencoded\\n\\nemail=%27+OR+%271%27%3D%271%27--+&password=x",
       "requires_local_access": false,
       "requires_auth": false
     }
   ]
 }"""
+
+
+def _salvage_truncated_findings(raw_content: str) -> Optional[list[dict]]:
+    """When a synthesis response was cut off mid-stream (done_reason=length), the
+    model may have already written out several complete, well-formed finding
+    objects before running out of budget on the last one. Recover those instead
+    of discarding the entire run: walk the "findings" array by brace depth
+    (string- and escape-aware, so braces inside quoted text don't miscount) and
+    keep every object that closed cleanly before the cutoff; drop only the one
+    that was still open when the text ran out.
+
+    Deliberately conservative: only ever returns objects that parse cleanly on
+    their own via json.loads, one at a time, so a truncated run can only ever
+    contribute a subset of what a complete run would — never fabricated or
+    merged content. Returns None if nothing could be salvaged."""
+    match = re.search(r'"findings"\s*:\s*\[', raw_content)
+    if not match:
+        return None
+
+    pos = match.end()
+    depth = 0
+    in_string = False
+    escape = False
+    obj_start: Optional[int] = None
+    salvaged: list[dict] = []
+
+    for i in range(pos, len(raw_content)):
+        ch = raw_content[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            if depth == 0:
+                obj_start = i
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and obj_start is not None:
+                try:
+                    salvaged.append(json.loads(raw_content[obj_start:i + 1]))
+                except json.JSONDecodeError:
+                    pass  # shouldn't happen given balanced braces, but never let one bad object abort the rest
+                obj_start = None
+        elif ch == "]" and depth == 0:
+            break  # array closed cleanly — nothing left to salvage past this point
+
+    return salvaged or None
 
 
 def _synthesize_once(
@@ -938,7 +1002,9 @@ def _synthesize_once(
     """Execute a single synthesis pass and apply deterministic severity caps."""
     num_ctx = _estimate_num_ctx(
         prompt_chars=len(context) + len(SYNTHESIS_SYSTEM_PROMPT),
-        output_budget=16384, floor=16384, ceiling=32768,
+        output_budget=SYNTHESIS_NUM_PREDICT,
+        floor=SYNTHESIS_NUM_PREDICT,
+        ceiling=SYNTHESIS_NUM_CTX_CEILING,
     )
 
     label = f"synthesizing findings ({run_label}, seed={seed}, temp={temperature})"
@@ -951,18 +1017,34 @@ def _synthesize_once(
                 {"role": "user", "content": f"REPOSITORY CONTEXT:\n\n{context}"},
             ],
             format=FINDING_SCHEMA,
-            options={"temperature": temperature, "seed": seed, "num_ctx": num_ctx, "num_predict": 16384},
+            options={"temperature": temperature, "seed": seed, "num_ctx": num_ctx, "num_predict": SYNTHESIS_NUM_PREDICT},
         )
     raw_content = response.get("message", {}).get("content", "")
     try:
         data = json.loads(raw_content)
     except json.JSONDecodeError:
         reason = response.get("done_reason", "unknown")
-        print(
-            f"    WARNING: {run_label} returned invalid JSON "
-            f"(done_reason={reason}, chars={len(raw_content)}); run ignored"
-        )
-        return None
+        if reason == "length":
+            salvaged = _salvage_truncated_findings(raw_content)
+            if salvaged:
+                print(
+                    f"    WARNING: {run_label} was truncated (done_reason=length, "
+                    f"chars={len(raw_content)}); salvaged {len(salvaged)} complete "
+                    f"finding(s) before the cutoff, discarding only the incomplete tail"
+                )
+                data = {"reasoning": "", "findings": salvaged}
+            else:
+                print(
+                    f"    WARNING: {run_label} was truncated (done_reason=length, "
+                    f"chars={len(raw_content)}) before any finding completed; run ignored"
+                )
+                return None
+        else:
+            print(
+                f"    WARNING: {run_label} returned invalid JSON "
+                f"(done_reason={reason}, chars={len(raw_content)}); run ignored"
+            )
+            return None
 
     reasoning = data.get("reasoning", "")
     if reasoning:
@@ -1057,8 +1139,8 @@ def _merge_cross_run_family_clusters(clusters: list[dict[str, Any]]) -> list[dic
 
 def resolve_finding_file(name: str, notes: list[FileNote]) -> str:
     """Map the file name a model reported onto an analyzed file. The model sometimes
-    names a function instead (e.g. "handleXmlUpload.ts" for a function inside
-    fileUpload.ts), so fall back to the functions recorded by tree-sitter."""
+    names a function instead of the file that defines it, so fall back to the
+    functions recorded by tree-sitter."""
     if any(n.rel_path == name for n in notes):
         return name
     resolved = resolve_reference(name, [Path(n.rel_path) for n in notes])
@@ -1372,11 +1454,10 @@ def run_poc_in_sandbox(
 
 
 def _html_signature(body: str) -> str:
-    """Cheap fingerprint of which HTML page was served: the <title>, since
-    Express error pages (401/410/500) and the Angular SPA fallback use
-    different titles but both start with '<!doctype html>'."""
-    match = re.search(r"<title>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
-    return (match.group(1) if match else body[:200]).strip().lower()
+    """Fingerprint of an HTML page, used to recognize a catch-all page (e.g. an SPA
+    shell) served for a wrong URL. Compares the whole page, because many sites give
+    different pages the same <title>."""
+    return re.sub(r"\s+", " ", body).strip().lower()
 
 
 # An opening tag plus, when present, everything up to its matching closing tag
@@ -1412,17 +1493,14 @@ def _evaluate_http_response(
     lowered = body.lower()
     family = _vuln_family(vt)
 
-    if "blocked illegal activity" in lowered or "unexpected path" in lowered:
-        return False, "likely NOT exploitable (blocked by app filter / invalid route)"
-
     # Matched via the vuln_family helper (not a raw "xss" substring check) so labels like
     # "Cross-Site Scripting" or "Reflected XSS" — which don't contain the literal "xss" —
-    # still get excused from the SPA-fallback check below instead of being misread as it.
+    # still get excused from the default-page check below instead of being misread as it.
     is_html_doc = lowered.lstrip().startswith(("<!doctype html", "<html"))
     if is_html_doc and family != "xss" and not any(k in vt for k in ("ssti", "template injection")):
         if baseline_sig is not None:
             if _html_signature(body) == baseline_sig:
-                return False, "likely NOT exploitable (SPA HTML fallback — likely wrong API endpoint)"
+                return False, "likely NOT exploitable (same page as the site root — likely wrong endpoint)"
             # A real app-level HTML page (e.g. an Express error page) that
             # differs from the baseline SPA shell — not a fallback, but also
             # not proof of exploitation on its own.

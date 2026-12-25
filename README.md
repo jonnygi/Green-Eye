@@ -68,13 +68,13 @@ The first run may need internet access to download the embedding model and Semgr
 
 ```bash
 # static scan only
-python greeneye_fixed.py path/to/project
+python greeneye.py path/to/project
 
 # with a JSON report
-python greeneye_fixed.py path/to/project --json-out report.json
+python greeneye.py path/to/project --json-out report.json
 
 # test HTTP PoCs against a local app
-python greeneye_fixed.py path/to/project --target-url http://localhost:3000
+python greeneye.py path/to/project --target-url http://localhost:3000
 ```
 
 The target must be a directory, not a single file.
@@ -86,6 +86,7 @@ The target must be a directory, not a single file.
 | `--sandbox-container` | Running Docker container for shell PoCs |
 | `--allow-shell-poc` | Required to actually run shell PoCs |
 | `--synthesis-runs` | Number of synthesis passes (default 3) |
+| `--parallel-synthesis` | Run synthesis passes concurrently (needs enough VRAM) |
 | `--no-semgrep` | Skip the Semgrep pass |
 | `--no-cache` | Discard cached analysis for this target |
 | `--json-out` | Write findings to a JSON file |
@@ -96,15 +97,15 @@ Analysis results are cached in `~/.cache/greeneye/`.
 
 ```bash
 pip install pytest
-pytest test_greeneye.py
+pytest greeneye_test.py
 ```
 
 ## Limitations
 
 - Files are truncated after 30,000 characters.
-- With `--target-url`, the tool fetches the site's homepage once to tell a real app response
-  apart from the SPA's default page. Without a reachable target, HTML PoC responses are reported
-  as unconfirmed rather than assumed to be the wrong endpoint.
+- With `--target-url`, the tool fetches the site root once. An HTML PoC response identical to it
+  (ignoring case and whitespace) is treated as a catch-all page, meaning a likely wrong endpoint.
+  Pages with per-request content, such as tokens, will not match and stay inconclusive.
 - A finding reported at different line numbers across synthesis runs is merged with other reports
   of the same vulnerability class in the same file, as long as the lines are within about 50 of
   each other and no single run reported both. This can occasionally merge two distinct bugs that
